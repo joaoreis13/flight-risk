@@ -1,0 +1,299 @@
+#!/bin/sh
+# scan-github - Scan GitHub organization/repositories for vulnerabilities using pluggable vuln-defs
+# Usage: scan-github --org <organization> [--repos <repo1,repo2>] [--vuln-defs <path>] [--output <dir>] [--verbose]
+
+set -e
+
+# Get the directory where this script is located
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
+
+# Source common functions
+# shellcheck source=../lib/scanner-common.sh
+. "$LIB_DIR/scanner-common.sh"
+
+# Default values
+ORGANIZATION=""
+REPOS=""
+OUTPUT_DIR="./scan-results"
+VERBOSE=false
+VULN_DEFS=""
+DEFAULT_VULN_DEFS="$SCRIPT_DIR/../vuln-defs/cve-2025-55182.json"
+CHECK_VERSION="$LIB_DIR/check-version.py"
+
+# Usage information
+show_help() {
+    cat <<EOF
+scan-github - Scan GitHub organization for vulnerable dependencies
+
+USAGE:
+    scan-github --org <organization> [OPTIONS]
+
+REQUIRED:
+    --org <name>        GitHub organization name to scan
+
+OPTIONS:
+    --repos <list>      Comma-separated list of specific repositories to scan
+                        (default: scan all repositories in organization)
+    --vuln-defs <path>  Path to vulnerability definitions JSON file
+                        (default: vuln-defs/cve-2025-55182.json)
+    --output <dir>      Output directory for scan results (default: ./scan-results)
+    --verbose           Enable verbose/debug output
+    --help              Show this help message
+
+EXAMPLES:
+    # Scan entire organization with default CVE definitions
+    scan-github --org your-github-org --output ./results
+
+    # Scan with a custom vulnerability definitions file
+    scan-github --org your-github-org --vuln-defs /path/to/my-cve.json
+
+    # Scan specific repositories
+    scan-github --org your-github-org --repos web-app,mobile-app,api-service
+
+    # Verbose mode for debugging
+    scan-github --org your-github-org --verbose
+
+VULNERABILITY DEFINITIONS:
+    The scanner uses pluggable JSON vulnerability definition files.
+    Each file defines one or more CVEs with affected packages, exact
+    versions, and/or version ranges. See vuln-defs/cve-2025-55182.json
+    for the expected format.
+
+    Supported matching modes:
+    - vulnerable_versions: exact version list (e.g., ["19.0.0", "19.1.0"])
+    - vulnerable_ranges: semver ranges (e.g., [">=14.3.0 <15.3.6"])
+
+OUTPUT:
+    Creates findings.json with:
+    {
+      "scan_date": "ISO-8601 timestamp",
+      "organization": "org-name",
+      "vuln_defs": "path-to-definitions",
+      "repositories": [
+        {
+          "name": "repo-name",
+          "url": "https://github.com/org/repo",
+          "vulnerable": true|false,
+          "findings": [
+            {
+              "file": "package.json",
+              "package": "react",
+              "version": "19.1.0",
+              "cve": "CVE-2025-55182",
+              "severity": "critical"
+            }
+          ]
+        }
+      ]
+    }
+
+REQUIREMENTS:
+    - GitHub CLI (gh) installed and authenticated
+    - jq for JSON processing
+    - Python 3 for semver comparison
+    - Network access to GitHub API
+
+EOF
+}
+
+# Parse command line arguments
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --org)
+                ORGANIZATION="$2"
+                shift 2
+                ;;
+            --repos)
+                REPOS="$2"
+                shift 2
+                ;;
+            --vuln-defs)
+                VULN_DEFS="$2"
+                shift 2
+                ;;
+            --output)
+                OUTPUT_DIR="$2"
+                shift 2
+                ;;
+            --verbose)
+                VERBOSE=true
+                shift
+                ;;
+            --help)
+                show_help
+                exit 0
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                echo ""
+                show_help
+                exit 1
+                ;;
+        esac
+    done
+
+    if [ -z "$ORGANIZATION" ]; then
+        log_error "Missing required argument: --org"
+        echo ""
+        show_help
+        exit 1
+    fi
+
+    if [ -z "$VULN_DEFS" ]; then
+        VULN_DEFS="$DEFAULT_VULN_DEFS"
+    fi
+
+    if [ ! -f "$VULN_DEFS" ]; then
+        log_error "Vulnerability definitions file not found: $VULN_DEFS"
+        exit 1
+    fi
+
+    if [ ! -f "$CHECK_VERSION" ]; then
+        log_error "Version checker not found: $CHECK_VERSION"
+        exit 1
+    fi
+}
+
+# Scan a single repository
+scan_repository() {
+    repo="$1"
+    log_info "Scanning repository: $repo"
+
+    findings="[]"
+
+    # Fetch package.json once
+    package_json=$(gh api "/repos/$ORGANIZATION/$repo/contents/package.json" \
+        --jq '.content' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+
+    if [ -z "$package_json" ]; then
+        log_debug "No package.json found in $repo"
+        jq -n \
+            --arg name "$repo" \
+            --arg url "https://github.com/$ORGANIZATION/$repo" \
+            '{name: $name, url: $url, vulnerable: false, findings: []}'
+        return
+    fi
+
+    packages=$(jq -r '.vulnerabilities[].packages[].name' "$VULN_DEFS" | sort -u)
+
+    for pkg in $packages; do
+        version=$(echo "$package_json" | \
+            jq -r ".dependencies.\"$pkg\" // .devDependencies.\"$pkg\" // empty" 2>/dev/null || echo "")
+
+        if [ -z "$version" ]; then
+            continue
+        fi
+
+        log_debug "Found $pkg version: $version in $repo"
+        clean_version=$(echo "$version" | sed 's/[^0-9.]//g')
+
+        if [ -z "$clean_version" ]; then
+            log_debug "Could not parse version '$version' for $pkg in $repo"
+            continue
+        fi
+
+        result=$(python3 "$CHECK_VERSION" "$pkg" "$clean_version" "$VULN_DEFS" 2>/dev/null || true)
+
+        if [ -z "$result" ]; then
+            continue
+        fi
+
+        is_vuln=$(echo "$result" | jq -r '.vulnerable // false')
+        if [ "$is_vuln" = "true" ]; then
+            cve=$(echo "$result" | jq -r '.cve // "unknown"')
+            severity=$(echo "$result" | jq -r '.severity // "unknown"')
+            log_warning "Vulnerable $pkg ($version) found in $repo [$cve]"
+            findings=$(echo "$findings" | jq \
+                --arg file "package.json" \
+                --arg package "$pkg" \
+                --arg version "$version" \
+                --arg cve "$cve" \
+                --arg severity "$severity" \
+                '. + [{file: $file, package: $package, version: $version, cve: $cve, severity: $severity}]')
+        fi
+    done
+
+    vulnerable="false"
+    if [ "$(echo "$findings" | jq 'length')" -gt 0 ]; then
+        vulnerable="true"
+    fi
+
+    jq -n \
+        --arg name "$repo" \
+        --arg url "https://github.com/$ORGANIZATION/$repo" \
+        --argjson vulnerable "$vulnerable" \
+        --argjson findings "$findings" \
+        '{name: $name, url: $url, vulnerable: $vulnerable, findings: $findings}'
+}
+
+# Main scanning logic
+main() {
+    parse_args "$@"
+
+    log_info "Starting GitHub vulnerability scan"
+    log_info "Organization: $ORGANIZATION"
+    log_info "Vulnerability definitions: $VULN_DEFS"
+
+    require_command "gh" "GitHub CLI (https://cli.github.com)"
+    require_command "jq" "jq JSON processor (https://jqlang.github.io/jq/)"
+    require_command "python3" "Python 3 interpreter"
+
+    setup_output_dir "$OUTPUT_DIR"
+
+    if [ -n "$REPOS" ]; then
+        log_info "Scanning specific repositories: $REPOS"
+        repo_list=$(echo "$REPOS" | tr ',' '\n')
+    else
+        log_info "Fetching repository list from organization..."
+        repo_list=$(gh repo list "$ORGANIZATION" --limit 1000 --json name --jq '.[].name')
+        repo_count=$(echo "$repo_list" | wc -l)
+        log_info "Found $repo_count repositories"
+    fi
+
+    # Use a temp file to accumulate results (avoids subshell variable loss)
+    results_file=$(mktemp)
+    echo "[]" > "$results_file"
+    scanned=0
+
+    while IFS= read -r repo; do
+        if [ -n "$repo" ]; then
+            result=$(scan_repository "$repo")
+            current=$(cat "$results_file")
+            echo "$current" | jq ". + [$result]" > "$results_file"
+            scanned=$((scanned + 1))
+        fi
+    done <<EOF
+$repo_list
+EOF
+
+    all_results=$(cat "$results_file")
+    rm -f "$results_file"
+
+    # Save results
+    output_file="$OUTPUT_DIR/findings.json"
+    scan_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+    jq -n \
+        --arg date "$scan_date" \
+        --arg org "$ORGANIZATION" \
+        --arg vuln_defs "$VULN_DEFS" \
+        --argjson repos "$all_results" \
+        '{
+            scan_date: $date,
+            organization: $org,
+            vuln_defs: $vuln_defs,
+            repositories: $repos
+        }' > "$output_file"
+
+    total_repos=$(echo "$all_results" | jq 'length')
+    vulnerable_repos=$(echo "$all_results" | jq '[.[] | select(.vulnerable == true)] | length')
+
+    log_success "Scan complete"
+    log_info "Results saved to: $output_file"
+    log_info "Total repositories scanned: $total_repos"
+    log_warning "Vulnerable repositories found: $vulnerable_repos"
+}
+
+main "$@"

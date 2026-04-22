@@ -1,0 +1,38 @@
+# Example targets configuration for gcp-ioc-scanner
+#
+# Customize these for your environment. Each target specifies a GCP project,
+# an environment label (used in output filenames), and a list of Kubernetes
+# services to scan.
+
+targets:
+  # --- Production -----------------------------------------------------------
+  - project: "my-gcp-project-prod"
+    environment: prd
+    services:
+      - namespace: frontend
+        pod_pattern: "web-app.*"
+        label: web-app
+
+      - namespace: api
+        pod_pattern: "api-gateway.*"
+        label: api-gateway
+
+      - namespace: payments
+        pod_pattern: "checkout-service.*"
+        label: checkout-service
+
+      - namespace: auth
+        pod_pattern: "auth-service.*"
+        label: auth-service
+
+  # --- Development ----------------------------------------------------------
+  - project: "my-gcp-project-dev"
+    environment: dev
+    services:
+      - namespace: frontend
+        pod_pattern: "web-app.*"
+        label: web-app
+
+      - namespace: api
+        pod_pattern: "api-gateway.*"
+        label: api-gateway

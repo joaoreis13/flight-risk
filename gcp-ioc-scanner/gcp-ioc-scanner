@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""
+gcp-ioc-scanner -- Generic GCP IOC log scanner.
+
+Queries GCP Cloud Logging for Indicator of Compromise (IOC) patterns
+across configurable targets (projects, namespaces, pods). Accepts YAML
+configs for both targets and IOC definitions so nothing is hardcoded.
+
+Requirements: Python 3.10+, pyyaml, gcloud CLI, jq
+"""
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    print("ERROR: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
+    sys.exit(1)
+
+
+def check_prerequisites():
+    """Verify that gcloud and jq are available on PATH."""
+    missing = []
+    for tool in ("gcloud", "jq"):
+        if shutil.which(tool) is None:
+            missing.append(tool)
+    if missing:
+        print(f"ERROR: required tools not found on PATH: {', '.join(missing)}", file=sys.stderr)
+        sys.exit(1)
+
+
+def load_yaml(path: str, label: str) -> dict:
+    """Load and return a YAML file, exiting on error."""
+    p = Path(path)
+    if not p.is_file():
+        print(f"ERROR: {label} file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+    with open(p) as f:
+        try:
+            data = yaml.safe_load(f)
+        except yaml.YAMLError as exc:
+            print(f"ERROR: invalid YAML in {label} file: {exc}", file=sys.stderr)
+            sys.exit(1)
+    if not isinstance(data, dict):
+        print(f"ERROR: {label} file must contain a YAML mapping at top level", file=sys.stderr)
+        sys.exit(1)
+    return data
+
+
+def validate_targets(data: dict) -> list[dict]:
+    targets = data.get("targets")
+    if not targets or not isinstance(targets, list):
+        print("ERROR: targets file must contain a 'targets' list", file=sys.stderr)
+        sys.exit(1)
+    for i, t in enumerate(targets):
+        for key in ("project", "environment", "services"):
+            if key not in t:
+                print(f"ERROR: target[{i}] missing required key '{key}'", file=sys.stderr)
+                sys.exit(1)
+        for j, svc in enumerate(t["services"]):
+            for key in ("namespace", "pod_pattern", "label"):
+                if key not in svc:
+                    print(
+                        f"ERROR: target[{i}].services[{j}] missing required key '{key}'",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+    return targets
+
+
+def validate_iocs(data: dict) -> list[dict]:
+    iocs = data.get("iocs")
+    if not iocs or not isinstance(iocs, list):
+        print("ERROR: IOC file must contain an 'iocs' list", file=sys.stderr)
+        sys.exit(1)
+    for i, ioc in enumerate(iocs):
+        for key in ("name", "filter"):
+            if key not in ioc:
+                print(f"ERROR: ioc[{i}] missing required key '{key}'", file=sys.stderr)
+                sys.exit(1)
+    return iocs
+
+
+def build_filter(namespace: str, pod_pattern: str, start: str, end: str, ioc_filter: str) -> str:
+    """Assemble the full GCP log filter string."""
+    return (
+        f'resource.type="k8s_container"\n'
+        f'resource.labels.namespace_name="{namespace}"\n'
+        f'resource.labels.pod_name=~"{pod_pattern}"\n'
+        f'timestamp>="{start}"\n'
+        f'timestamp<="{end}"\n'
+        f'{ioc_filter}'
+    )
+
+
+def run_query(project: str, log_filter: str, limit: int,
+              output_path: Path, verbose: bool) -> int:
+    """Run gcloud logging read; write results to output_path. Returns hit count."""
+    cmd = [
+        "gcloud", "logging", "read",
+        log_filter,
+        f"--project={project}",
+        "--format=json",
+        f"--limit={limit}",
+    ]
+
+    if verbose:
+        print(f"  CMD: {' '.join(cmd[:4])} ... --project={project}", file=sys.stderr)
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        print(f"  TIMEOUT: query exceeded 600s for {output_path.name}", file=sys.stderr)
+        output_path.write_text("[]\n")
+        return 0
+
+    if result.returncode != 0:
+        print(f"  ERROR: gcloud failed for {output_path.name}: {result.stderr.strip()}", file=sys.stderr)
+        output_path.write_text("[]\n")
+        return 0
+
+    output_path.write_text(result.stdout if result.stdout.strip() else "[]\n")
+
+    # Count entries
+    try:
+        entries = json.loads(result.stdout) if result.stdout.strip() else []
+        return len(entries)
+    except json.JSONDecodeError:
+        return 0
+
+
+def generate_summary(results: list[dict], targets_file: str, iocs_file: str,
+                     start: str, end: str, output_dir: Path):
+    """Write summary.json with scan metadata and aggregated counts."""
+    # Aggregate per IOC
+    ioc_totals: dict[str, int] = {}
+    # Aggregate per target (env/label)
+    target_totals: dict[str, int] = {}
+
+    for r in results:
+        ioc_name = r["ioc_name"]
+        target_key = f"{r['environment']}/{r['label']}"
+        ioc_totals[ioc_name] = ioc_totals.get(ioc_name, 0) + r["count"]
+        target_totals[target_key] = target_totals.get(target_key, 0) + r["count"]
+
+    summary = {
+        "scan_metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "time_range": {"start": start, "end": end},
+            "targets_file": targets_file,
+            "iocs_file": iocs_file,
+            "total_queries": len(results),
+            "total_hits": sum(r["count"] for r in results),
+        },
+        "results": results,
+        "totals_by_ioc": ioc_totals,
+        "totals_by_target": target_totals,
+    }
+
+    summary_path = output_dir / "summary.json"
+    with open(summary_path, "w") as f:
+        json.dump(summary, f, indent=2)
+    print(f"\nSummary written to {summary_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Scan GCP logs for IOC patterns across configured targets.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Example:\n"
+            "  gcp-ioc-scanner \\\n"
+            "    --targets targets.yaml \\\n"
+            "    --iocs iocs/cve-2025-55182.yaml \\\n"
+            "    --start 2026-01-12 --end 2026-04-12 \\\n"
+            "    --output ./results"
+        ),
+    )
+    parser.add_argument("--targets", required=True, help="Path to targets YAML config")
+    parser.add_argument("--iocs", required=True, help="Path to IOC definitions YAML")
+    parser.add_argument("--start", required=True, help="Start date/time (ISO 8601, e.g. 2026-01-12)")
+    parser.add_argument("--end", required=True, help="End date/time (ISO 8601, e.g. 2026-04-12)")
+    parser.add_argument("--output", required=True, help="Directory for result files")
+    parser.add_argument("--limit", type=int, default=10000, help="Max log entries per query (default: 10000)")
+    parser.add_argument("--verbose", action="store_true", help="Print gcloud commands being executed")
+    args = parser.parse_args()
+
+    # Normalise timestamps -- accept bare dates
+    start_ts = args.start if "T" in args.start else f"{args.start}T00:00:00Z"
+    end_ts = args.end if "T" in args.end else f"{args.end}T23:59:59Z"
+
+    check_prerequisites()
+
+    targets = validate_targets(load_yaml(args.targets, "targets"))
+    iocs = validate_iocs(load_yaml(args.iocs, "IOC"))
+
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    total_queries = sum(len(t["services"]) for t in targets) * len(iocs)
+
+    print("=" * 68)
+    print("GCP IOC Scanner")
+    print("=" * 68)
+    print(f"Time range : {start_ts} -- {end_ts}")
+    print(f"Targets    : {len(targets)} project(s), {sum(len(t['services']) for t in targets)} service(s)")
+    print(f"IOCs       : {len(iocs)} pattern(s)")
+    print(f"Queries    : {total_queries}")
+    print(f"Output     : {output_dir.resolve()}")
+    print(f"Limit      : {args.limit} entries/query")
+    print("=" * 68)
+    print()
+
+    all_results: list[dict] = []
+    query_num = 0
+
+    for target in targets:
+        project = target["project"]
+        env = target["environment"]
+
+        for svc in target["services"]:
+            namespace = svc["namespace"]
+            pod_pattern = svc["pod_pattern"]
+            label = svc["label"]
+
+            for ioc in iocs:
+                query_num += 1
+                ioc_name = ioc["name"]
+                confidence = ioc.get("confidence", "unknown")
+                description = ioc.get("description", "")
+
+                out_file = output_dir / f"{env}-{label}-{ioc_name}.json"
+
+                print(
+                    f"[{query_num}/{total_queries}] {env}/{label} -- {ioc_name} ({confidence})"
+                )
+
+                log_filter = build_filter(namespace, pod_pattern, start_ts, end_ts, ioc["filter"])
+                count = run_query(project, log_filter, args.limit, out_file, args.verbose)
+
+                print(f"  -> {count} result(s)  =>  {out_file.name}")
+
+                all_results.append({
+                    "project": project,
+                    "environment": env,
+                    "namespace": namespace,
+                    "label": label,
+                    "ioc_name": ioc_name,
+                    "ioc_confidence": confidence,
+                    "ioc_description": description,
+                    "count": count,
+                    "output_file": out_file.name,
+                })
+
+    print()
+    print("=" * 68)
+    print("Scan complete")
+    print("=" * 68)
+
+    generate_summary(all_results, args.targets, args.iocs, start_ts, end_ts, output_dir)
+
+    # Print quick totals
+    total_hits = sum(r["count"] for r in all_results)
+    print(f"\nTotal hits: {total_hits}")
+    if total_hits > 0:
+        print("\nHits by IOC:")
+        ioc_counts: dict[str, int] = {}
+        for r in all_results:
+            ioc_counts[r["ioc_name"]] = ioc_counts.get(r["ioc_name"], 0) + r["count"]
+        for name, count in ioc_counts.items():
+            print(f"  {name}: {count}")
+
+        print("\nHits by target:")
+        tgt_counts: dict[str, int] = {}
+        for r in all_results:
+            key = f"{r['environment']}/{r['label']}"
+            tgt_counts[key] = tgt_counts.get(key, 0) + r["count"]
+        for name, count in tgt_counts.items():
+            print(f"  {name}: {count}")
+
+
+if __name__ == "__main__":
+    main()

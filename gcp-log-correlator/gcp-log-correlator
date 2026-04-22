@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""GCP Log Event Correlator.
+
+Correlates two types of GCP Cloud Logging events: for each "trigger" event,
+finds the closest preceding event on the same pod within a configurable time
+window.  Generic replacement for investigation-specific correlation scripts.
+
+Requirements: gcloud CLI installed and authenticated.
+Dependencies: Python 3.8+ standard library only.
+"""
+
+import argparse, csv, json, re, shutil, subprocess, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+def log(msg, verbose_only=False, verbose=False):
+    if verbose_only and not verbose:
+        return
+    print(msg, file=sys.stderr, flush=True)
+
+
+def parse_window(s):
+    m = re.fullmatch(r"(\d+)\s*([smh])", s.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError(f"Invalid window '{s}'. Use e.g. 5s, 30s, 5m, 1h.")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def iso_parse(ts):
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def gcloud_read(project, query, limit=500, timeout=60):
+    cmd = ["gcloud", "logging", "read", query,
+           f"--project={project}", "--format=json", f"--limit={limit}", "--order=desc"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        return None, r.stderr.strip()
+    return (json.loads(r.stdout) if r.stdout.strip() else []), None
+
+
+def build_filter(namespace, pod_expr, pod_op, start, end, extra):
+    return "\n".join([
+        'resource.type="k8s_container"',
+        f'resource.labels.namespace_name="{namespace}"',
+        f'resource.labels.pod_name{pod_op}"{pod_expr}"',
+        f'timestamp>="{start}"', f'timestamp<"{end}"', extra,
+    ])
+
+
+def confidence_label(gap_ms):
+    return "high" if gap_ms < 1000 else ("medium" if gap_ms < 5000 else "low")
+
+
+def extract_text(entry):
+    tp = entry.get("textPayload")
+    if tp:
+        return tp if isinstance(tp, str) else "\n".join(tp)
+    jp = entry.get("jsonPayload")
+    if jp:
+        return json.dumps(jp, ensure_ascii=False)
+    return entry.get("protoPayload", {}).get("methodName", "")
+
+
+def extract_http(entry):
+    hr = entry.get("httpRequest", {})
+    if not hr:
+        return {}
+    return {k: hr.get(v, "") for k, v in [
+        ("method", "requestMethod"), ("url", "requestUrl"), ("status", "status"),
+        ("source_ip", "remoteIp"), ("user_agent", "userAgent"), ("referer", "referer"),
+    ]}
+
+
+# -- Core ------------------------------------------------------------------
+
+def fetch_triggers(project, ns, pod_pat, filt, start, end, limit, verbose):
+    log(f"Querying trigger events from project {project}...")
+    q = build_filter(ns, pod_pat, "=~", start, end, filt)
+    log(f"Filter:\n{q}", verbose_only=True, verbose=verbose)
+    entries, err = gcloud_read(project, q, limit=limit, timeout=120)
+    if entries is None:
+        log(f"ERROR: gcloud query failed: {err}"); sys.exit(1)
+    log(f"Found {len(entries)} trigger events.")
+    return entries
+
+
+def correlate(triggers, project, ns, prec_filter, window_secs, verbose):
+    total = len(triggers)
+    results = []
+    for idx, trig in enumerate(triggers, 1):
+        ts = trig.get("timestamp", "")
+        if not ts:
+            log(f"  [{idx}/{total}] No timestamp, skipping."); continue
+        trig_time = iso_parse(ts)
+        pod = trig.get("resource", {}).get("labels", {}).get("pod_name", "")
+        tns = trig.get("resource", {}).get("labels", {}).get("namespace_name", ns)
+        start_s = (trig_time - timedelta(seconds=window_secs)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        end_s = trig_time.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        log(f"  [{idx}/{total}] {ts}  pod={pod}", verbose_only=True, verbose=verbose)
+
+        q = build_filter(tns, pod, "=", start_s, end_s, prec_filter)
+        entries, err = gcloud_read(project, q, limit=500, timeout=60)
+
+        best, best_gap = None, None
+        for e in (entries or []):
+            ets = e.get("timestamp", "")
+            if not ets:
+                continue
+            et = iso_parse(ets)
+            if et < trig_time:
+                gap = (trig_time - et).total_seconds()
+                if best_gap is None or gap < best_gap:
+                    best_gap, best = gap, e
+
+        rec = {"sequence": idx, "trigger": {"timestamp": ts, "pod_name": pod,
+               "text": extract_text(trig)[:500]}}
+        if best is not None:
+            gap_ms = int(best_gap * 1000)
+            log(f"  [{idx}/{total}] Correlated (gap {gap_ms}ms)")
+            prec = {"timestamp": best.get("timestamp", ""), "text": extract_text(best)[:500]}
+            prec.update(extract_http(best))
+            rec.update(preceding=prec, gap_ms=gap_ms, confidence=confidence_label(gap_ms))
+        else:
+            if entries is None:
+                log(f"  [{idx}/{total}] Query error: {err}", verbose_only=True, verbose=verbose)
+            else:
+                log(f"  [{idx}/{total}] No preceding events in window.", verbose_only=True, verbose=verbose)
+            rec.update(preceding=None, gap_ms=None, confidence=None)
+        results.append(rec)
+    return results
+
+
+# -- Output ----------------------------------------------------------------
+
+def compute_summary(corrs):
+    matched = [c for c in corrs if c["preceding"]]
+    gaps = [c["gap_ms"] for c in matched]
+    s = {"total_triggers": len(corrs), "correlated": len(matched),
+         "uncorrelated": len(corrs) - len(matched),
+         "correlation_rate": round(len(matched) / len(corrs), 3) if corrs else 0}
+    if gaps:
+        s["gap_stats"] = {"min_ms": min(gaps), "max_ms": max(gaps),
+                          "avg_ms": round(sum(gaps) / len(gaps))}
+        s["confidence"] = {"high_under_1s": sum(1 for g in gaps if g < 1000),
+                           "medium_1s_to_5s": sum(1 for g in gaps if 1000 <= g < 5000),
+                           "low_over_5s": sum(1 for g in gaps if g >= 5000)}
+    else:
+        s["gap_stats"] = {"min_ms": None, "max_ms": None, "avg_ms": None}
+        s["confidence"] = {"high_under_1s": 0, "medium_1s_to_5s": 0, "low_over_5s": 0}
+    return s
+
+
+def write_json(out, meta, corrs):
+    p = out / "correlations.json"
+    with open(p, "w") as f:
+        json.dump({"metadata": meta, "summary": compute_summary(corrs),
+                    "correlations": corrs}, f, indent=2, ensure_ascii=False)
+    log(f"JSON output: {p}")
+
+
+def write_csv(out, corrs):
+    p = out / "correlations.csv"
+    hdrs = ["sequence", "trigger_timestamp", "trigger_pod", "trigger_text_short",
+            "preceding_timestamp", "preceding_text_short", "gap_ms", "confidence"]
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(hdrs)
+        for c in corrs:
+            t, pr = c["trigger"], c.get("preceding") or {}
+            w.writerow([c["sequence"], t["timestamp"], t["pod_name"],
+                        t["text"][:120].replace("\n", " "), pr.get("timestamp", ""),
+                        pr.get("text", "")[:120].replace("\n", " "),
+                        c["gap_ms"] if c["gap_ms"] is not None else "", c["confidence"] or ""])
+    log(f"CSV output: {p}")
+
+
+def _count(items, key):
+    d = {}
+    for i in items:
+        v = i.get(key, "")
+        if v:
+            d[v] = d.get(v, 0) + 1
+    return d
+
+
+def write_markdown(out, meta, corrs):
+    summary = compute_summary(corrs)
+    p = out / "correlations.md"
+    matched = [c for c in corrs if c["preceding"]]
+    with open(p, "w") as f:
+        w = f.write
+        w("# GCP Log Event Correlation Report\n\n")
+        for k, v in [("Project", meta["project"]), ("Namespace", meta["namespace"]),
+                      ("Pod pattern", f"`{meta['pod_pattern']}`"),
+                      ("Window", f"{meta['window_seconds']}s"),
+                      ("Time range", f"{meta['time_range']['start']} to {meta['time_range']['end']}"),
+                      ("Generated", meta["generated"])]:
+            w(f"**{k}**: {v}\n")
+        w("\n## Summary\n\n| Metric | Value |\n|---|---|\n")
+        for k, v in [("Total triggers", summary["total_triggers"]),
+                      ("Correlated", summary["correlated"]),
+                      ("Uncorrelated", summary["uncorrelated"]),
+                      ("Correlation rate", f"{summary['correlation_rate']*100:.1f}%")]:
+            w(f"| {k} | {v} |\n")
+        gs = summary["gap_stats"]
+        if gs["min_ms"] is not None:
+            w("\n### Gap Statistics\n\n| Stat | Value |\n|---|---|\n")
+            w(f"| Min | {gs['min_ms']}ms |\n| Max | {gs['max_ms']}ms ({gs['max_ms']/1000:.1f}s) |\n")
+            w(f"| Avg | {gs['avg_ms']}ms |\n\n### Confidence Distribution\n\n")
+            cn = summary["confidence"]
+            w(f"- HIGH (<1s): {cn['high_under_1s']}\n- MEDIUM (1-5s): {cn['medium_1s_to_5s']}\n")
+            w(f"- LOW (>5s): {cn['low_over_5s']}\n")
+        w("\n---\n\n## Correlations\n\n")
+        for c in corrs:
+            t = c["trigger"]
+            w(f"### Sequence #{c['sequence']}\n\n")
+            if c["preceding"]:
+                pr, gap = c["preceding"], c["gap_ms"]
+                w(f"**Confidence**: {c['confidence'].upper()} ({gap}ms gap)\n\n")
+                w("**Preceding event**\n\n")
+                w(f"- Timestamp: `{pr['timestamp']}`\n")
+                if pr.get("method"):
+                    w(f"- Method: `{pr['method']}`\n- URL: `{pr.get('url','')}`\n")
+                    w(f"- Status: `{pr.get('status','')}`\n- Source IP: `{pr.get('source_ip','')}`\n")
+                else:
+                    w(f"- Text: `{pr['text'][:200]}`\n")
+                w(f"\n```\n     |\n ({gap}ms)\n     v\n```\n\n**Trigger event**\n\n")
+            else:
+                w("**No preceding event found in window**\n\n")
+            w(f"- Timestamp: `{t['timestamp']}`\n- Pod: `{t['pod_name']}`\n")
+            w(f"- Text: `{t['text'][:200]}`\n\n---\n\n")
+        # HTTP breakdown
+        http_m = [c for c in matched if c["preceding"].get("method")]
+        if http_m:
+            precs = [c["preceding"] for c in http_m]
+            w("## HTTP Breakdown\n\n")
+            for title, key in [("Method Distribution", "method"),
+                                ("Status Distribution", "status"),
+                                ("Source IP Distribution", "source_ip")]:
+                d = _count(precs, key)
+                if d:
+                    w(f"### {title}\n\n")
+                    for v, n in sorted(d.items(), key=lambda x: x[1], reverse=True):
+                        w(f"- **{v}**: {n}\n")
+                    w("\n")
+    log(f"Markdown output: {p}")
+
+
+# -- CLI -------------------------------------------------------------------
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Correlate two types of GCP Cloud Logging events by time proximity on the same pod.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Example:\n  gcp-log-correlator \\\n"
+               '    --project my-gcp-project-prod \\\n'
+               '    --namespace frontend \\\n'
+               '    --pod-pattern "web-app.*" \\\n'
+               '    --trigger-filter \'textPayload=~"Command failed"\' \\\n'
+               '    --preceding-filter \'httpRequest.requestMethod:*\' \\\n'
+               '    --window 5s --start 2026-01-12T00:00:00Z --end 2026-04-12T23:59:59Z')
+    a = p.add_argument
+    a("--project", required=True, help="GCP project ID")
+    a("--namespace", required=True, help="Kubernetes namespace")
+    a("--pod-pattern", required=True, help="Pod name regex (GCP RE2)")
+    a("--trigger-filter", required=True, help="GCP log filter for trigger events")
+    a("--preceding-filter", required=True, help="GCP log filter for preceding events")
+    a("--window", default="5s", help="Correlation window (e.g. 5s, 30s, 5m, 1h). Default: 5s")
+    a("--start", required=True, help="Start time ISO 8601")
+    a("--end", required=True, help="End time ISO 8601")
+    a("--output", default="./results", help="Output directory. Default: ./results")
+    a("--format", default="json", help="Comma-separated: json, markdown, csv. Default: json")
+    a("--limit", type=int, default=10000, help="Max trigger events. Default: 10000")
+    a("--verbose", action="store_true", help="Verbose progress on stderr")
+    args = p.parse_args()
+
+    if not shutil.which("gcloud"):
+        log("ERROR: gcloud CLI not found. Install Google Cloud SDK first."); sys.exit(1)
+
+    window_secs = parse_window(args.window)
+    formats = [f.strip().lower() for f in args.format.split(",")]
+    bad = set(formats) - {"json", "markdown", "csv"}
+    if bad:
+        log(f"ERROR: Unknown format(s): {', '.join(bad)}"); sys.exit(1)
+
+    out = Path(args.output)
+    out.mkdir(parents=True, exist_ok=True)
+
+    meta = {"project": args.project, "namespace": args.namespace,
+            "pod_pattern": args.pod_pattern, "trigger_filter": args.trigger_filter,
+            "preceding_filter": args.preceding_filter, "window_seconds": window_secs,
+            "time_range": {"start": args.start, "end": args.end},
+            "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    log("=" * 70)
+    log("GCP Log Event Correlator")
+    log("=" * 70)
+    for k, v in [("Project", args.project), ("Namespace", args.namespace),
+                  ("Pod pattern", args.pod_pattern), ("Window", f"{window_secs}s"),
+                  ("Time range", f"{args.start} -> {args.end}"),
+                  ("Trigger limit", args.limit), ("Output formats", ", ".join(formats)),
+                  ("Output dir", out.resolve())]:
+        log(f"  {k+':':<16} {v}")
+    log("")
+
+    triggers = fetch_triggers(args.project, args.namespace, args.pod_pattern,
+                              args.trigger_filter, args.start, args.end, args.limit, args.verbose)
+    if not triggers:
+        log("No trigger events found. Nothing to correlate."); sys.exit(0)
+
+    log(f"\nCorrelating {len(triggers)} triggers (window={window_secs}s)...")
+    corrs = correlate(triggers, args.project, args.namespace,
+                      args.preceding_filter, window_secs, args.verbose)
+
+    s = compute_summary(corrs)
+    log("\n" + "=" * 70)
+    log("CORRELATION COMPLETE")
+    log("=" * 70)
+    log(f"  Total triggers:   {s['total_triggers']}")
+    log(f"  Correlated:       {s['correlated']}")
+    log(f"  Uncorrelated:     {s['uncorrelated']}")
+    log(f"  Correlation rate: {s['correlation_rate']*100:.1f}%")
+    gs = s["gap_stats"]
+    if gs["min_ms"] is not None:
+        log(f"  Gap min/avg/max:  {gs['min_ms']}ms / {gs['avg_ms']}ms / {gs['max_ms']}ms")
+        cn = s["confidence"]
+        log(f"  Confidence:       HIGH={cn['high_under_1s']}  MEDIUM={cn['medium_1s_to_5s']}  LOW={cn['low_over_5s']}")
+    log("")
+
+    if "json" in formats:
+        write_json(out, meta, corrs)
+    if "csv" in formats:
+        write_csv(out, corrs)
+    if "markdown" in formats:
+        write_markdown(out, meta, corrs)
+    log("Done.")
+
+
+if __name__ == "__main__":
+    main()

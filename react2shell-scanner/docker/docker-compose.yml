@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  # Main scanner service for automated scans
+  scanner:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    volumes:
+      # Mount GitHub token (read-only)
+      - ~/.config/gh:/root/.config/gh:ro
+      # Mount GCP credentials (read-only)
+      - ~/.config/gcloud:/root/.config/gcloud:ro
+      # Mount results directory (read-write)
+      - ./results:/results
+    environment:
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - GCP_PROJECT=${GCP_PROJECT:-}
+      - VERBOSE=${VERBOSE:-false}
+    command: scan-all --help
+
+  # Interactive shell service for manual scans
+  scanner-shell:
+    extends: scanner
+    stdin_open: true
+    tty: true
+    command: /bin/bash
+
+# Volume for persistent results
+volumes:
+  results:

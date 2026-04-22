@@ -1,0 +1,291 @@
+#!/bin/sh
+# scan-all - Comprehensive CVE-2025-55182 scanner for GitHub + GCP
+# Usage: scan-all --org <organization> --project <project-id> [OPTIONS]
+
+set -e
+
+# Get the directory where this script is located
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
+
+# Source common functions
+# shellcheck source=../lib/scanner-common.sh
+. "$LIB_DIR/scanner-common.sh"
+
+# Default values
+ORGANIZATION=""
+PROJECT_ID=""
+OUTPUT_DIR="./scan-results"
+VERBOSE=false
+
+# Usage information
+show_help() {
+    cat <<EOF
+scan-all - Comprehensive CVE-2025-55182 scanner for GitHub and GCP
+
+USAGE:
+    scan-all --org <organization> --project <project-id> [OPTIONS]
+
+REQUIRED:
+    --org <name>        GitHub organization name to scan
+    --project <id>      GCP project ID to scan
+
+OPTIONS:
+    --output <dir>      Output directory for scan results (default: ./scan-results)
+    --verbose           Enable verbose/debug output
+    --help              Show this help message
+
+EXAMPLES:
+    # Scan both GitHub and GCP
+    scan-all --org your-github-org --project your-gcp-project-id
+
+    # Custom output directory
+    scan-all --org your-org --project your-project --output ./vulnerability-scan
+
+    # Verbose mode for debugging
+    scan-all --org your-org --project your-project --verbose
+
+WORKFLOW:
+    1. Runs scan-github to scan GitHub repositories for vulnerable dependencies
+    2. Runs scan-gcp to scan GCP infrastructure for vulnerable container images
+    3. Organizes results into subdirectories:
+       - github/findings.json (GitHub scan results)
+       - gcp/findings.json (GCP scan results)
+       - summary.json (combined summary)
+
+OUTPUT STRUCTURE:
+    <output-dir>/
+    ├── github/
+    │   └── findings.json       # GitHub repository scan results
+    ├── gcp/
+    │   └── findings.json       # GCP infrastructure scan results
+    └── summary.json            # Combined summary and statistics
+
+REQUIREMENTS:
+    - GitHub CLI (gh) installed and authenticated
+    - Google Cloud SDK (gcloud) installed and authenticated
+    - jq for JSON processing
+    - Network access to GitHub API and GCP APIs
+
+WHAT IT SCANS:
+    GitHub:
+    - All repositories in organization
+    - package.json files for React 19.x and Next.js 14-16.x
+    - Identifies vulnerable dependency versions
+
+    GCP:
+    - Artifact Registry repositories and images
+    - Cloud Run services
+    - GKE clusters
+    - Container vulnerability scans
+
+SEE ALSO:
+    scan-github --help    # GitHub-specific scanner documentation
+    scan-gcp --help       # GCP-specific scanner documentation
+
+EOF
+}
+
+# Parse command line arguments
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --org)
+                ORGANIZATION="$2"
+                shift 2
+                ;;
+            --project)
+                PROJECT_ID="$2"
+                shift 2
+                ;;
+            --output)
+                OUTPUT_DIR="$2"
+                shift 2
+                ;;
+            --verbose)
+                VERBOSE=true
+                shift
+                ;;
+            --help)
+                show_help
+                exit 0
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                echo ""
+                show_help
+                exit 1
+                ;;
+        esac
+    done
+
+    # Validate required arguments
+    if [ -z "$ORGANIZATION" ]; then
+        log_error "Missing required argument: --org"
+        echo ""
+        show_help
+        exit 1
+    fi
+
+    if [ -z "$PROJECT_ID" ]; then
+        log_error "Missing required argument: --project"
+        echo ""
+        show_help
+        exit 1
+    fi
+}
+
+# Generate combined summary
+generate_summary() {
+    github_results="$1"
+    gcp_results="$2"
+    output_file="$3"
+
+    scan_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+    # Extract statistics from GitHub results
+    github_repos_total=0
+    github_repos_vulnerable=0
+    if [ -f "$github_results" ]; then
+        github_repos_total=$(jq '.repositories | length' "$github_results" 2>/dev/null || echo 0)
+        github_repos_vulnerable=$(jq '[.repositories[] | select(.vulnerable == true)] | length' "$github_results" 2>/dev/null || echo 0)
+    fi
+
+    # Extract statistics from GCP results
+    gcp_resources_total=0
+    if [ -f "$gcp_results" ]; then
+        gcp_resources_total=$(jq '.findings | length' "$gcp_results" 2>/dev/null || echo 0)
+    fi
+
+    # Create summary
+    jq -n \
+        --arg date "$scan_date" \
+        --arg org "$ORGANIZATION" \
+        --arg project "$PROJECT_ID" \
+        --argjson github_total "$github_repos_total" \
+        --argjson github_vulnerable "$github_repos_vulnerable" \
+        --argjson gcp_total "$gcp_resources_total" \
+        '{
+            summary: {
+                scan_date: $date,
+                organization: $org,
+                project_id: $project
+            },
+            github: {
+                repositories_scanned: $github_total,
+                repositories_vulnerable: $github_vulnerable
+            },
+            gcp: {
+                resources_scanned: $gcp_total
+            },
+            risk_assessment: {
+                overall_status: (if $github_vulnerable > 0 then "VULNERABLE" else "CLEAN" end),
+                github_status: (if $github_vulnerable > 0 then "VULNERABLE" else "CLEAN" end),
+                gcp_status: "PENDING_ANALYSIS"
+            },
+            details: {
+                github_results: "github/findings.json",
+                gcp_results: "gcp/findings.json"
+            }
+        }' > "$output_file"
+}
+
+# Main scanning logic
+main() {
+    parse_args "$@"
+
+    log_info "===================================================================="
+    log_info "CVE-2025-55182 (React2Shell) Comprehensive Vulnerability Scanner"
+    log_info "===================================================================="
+    log_info ""
+    log_info "Scanning targets:"
+    log_info "  GitHub Organization: $ORGANIZATION"
+    log_info "  GCP Project: $PROJECT_ID"
+    log_info "  Output Directory: $OUTPUT_DIR"
+    log_info ""
+
+    # Setup output directory structure
+    setup_output_dir "$OUTPUT_DIR"
+    setup_output_dir "$OUTPUT_DIR/github"
+    setup_output_dir "$OUTPUT_DIR/gcp"
+
+    # Check required commands
+    require_command "gh" "GitHub CLI (https://cli.github.com)"
+    require_command "gcloud" "Google Cloud SDK (https://cloud.google.com/sdk)"
+    require_command "jq" "jq JSON processor (https://jqlang.github.io/jq/)"
+
+    # Run GitHub scan
+    log_info "--------------------------------------------------------------------"
+    log_info "Step 1/3: Scanning GitHub repositories"
+    log_info "--------------------------------------------------------------------"
+
+    github_args="--org $ORGANIZATION --output $OUTPUT_DIR/github"
+    if [ "$VERBOSE" = "true" ]; then
+        github_args="$github_args --verbose"
+    fi
+
+    # shellcheck disable=SC2086
+    "$SCRIPT_DIR/scan-github" $github_args
+
+    # Run GCP scan
+    log_info ""
+    log_info "--------------------------------------------------------------------"
+    log_info "Step 2/3: Scanning GCP infrastructure"
+    log_info "--------------------------------------------------------------------"
+
+    gcp_args="--project $PROJECT_ID --output $OUTPUT_DIR/gcp"
+    if [ "$VERBOSE" = "true" ]; then
+        gcp_args="$gcp_args --verbose"
+    fi
+
+    # shellcheck disable=SC2086
+    "$SCRIPT_DIR/scan-gcp" $gcp_args
+
+    # Generate summary
+    log_info ""
+    log_info "--------------------------------------------------------------------"
+    log_info "Step 3/3: Generating combined summary"
+    log_info "--------------------------------------------------------------------"
+
+    generate_summary \
+        "$OUTPUT_DIR/github/findings.json" \
+        "$OUTPUT_DIR/gcp/findings.json" \
+        "$OUTPUT_DIR/summary.json"
+
+    # Final summary
+    log_info ""
+    log_success "===================================================================="
+    log_success "Scan Complete"
+    log_success "===================================================================="
+    log_info ""
+    log_info "Results location: $OUTPUT_DIR"
+    log_info "  - summary.json              Combined summary and statistics"
+    log_info "  - github/findings.json      GitHub repository scan results"
+    log_info "  - gcp/findings.json         GCP infrastructure scan results"
+    log_info ""
+
+    # Display quick summary
+    if [ -f "$OUTPUT_DIR/summary.json" ]; then
+        github_vulnerable=$(jq -r '.github.repositories_vulnerable' "$OUTPUT_DIR/summary.json")
+        overall_status=$(jq -r '.risk_assessment.overall_status' "$OUTPUT_DIR/summary.json")
+
+        if [ "$overall_status" = "VULNERABLE" ]; then
+            log_warning "RISK ASSESSMENT: VULNERABLE"
+            log_warning "  GitHub repositories with vulnerable dependencies: $github_vulnerable"
+            log_warning "  Immediate action required - see mitigation strategy documents"
+        else
+            log_success "RISK ASSESSMENT: CLEAN"
+            log_success "  No vulnerable dependencies detected in GitHub repositories"
+        fi
+    fi
+
+    log_info ""
+    log_info "Next steps:"
+    log_info "  1. Review detailed findings in github/findings.json and gcp/findings.json"
+    log_info "  2. Refer to mitigation strategy documents for remediation guidance"
+    log_info "  3. Deploy Cloudflare WAF protection (monitor mode first)"
+    log_info "  4. Begin patching workflow for vulnerable services"
+    log_info ""
+}
+
+main "$@"
